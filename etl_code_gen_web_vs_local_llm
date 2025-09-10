@@ -1,0 +1,194 @@
+# ------------------- IMPORTS -------------------
+import streamlit as st
+import pandas as pd
+from io import StringIO, BytesIO
+import requests  # for Ollama local LLM
+from openai import OpenAI
+
+# Optional PDF parsing
+try:
+    from PyPDF2 import PdfReader
+except ImportError:
+    PdfReader = None
+
+# ------------------- PAGE CONFIG -------------------
+st.set_page_config(
+    page_title="ETL Mapping Assistant",
+    page_icon="🤖",
+    layout="wide",
+)
+
+# ------------------- HEADER -------------------
+st.title("📊 Insurance ETL Mapping Assistant")
+st.markdown(
+    "This assistant helps **data analysts** build ETL mapping sheets "
+    "from insurance source systems (System6, eBiz, Meridian, CRS, Duckcreek) "
+    "into the common data model. Choose **API** or **Local LLM** below."
+)
+
+# ------------------- SIDEBAR -------------------
+st.sidebar.header("⚙️ Settings")
+temperature = st.sidebar.slider("Creativity (Temperature)", 0.0, 1.0, 0.3)
+max_tokens = st.sidebar.number_input(
+    "Max Tokens", min_value=100, max_value=3000, value=800, step=100
+)
+
+# ------------------- INPUT PROMPT -------------------
+st.subheader("📝 Enter Your ETL Mapping Request")
+prompt = st.text_area(
+    "Write your ETL mapping request here:",
+    placeholder="E.g., I want Policy and payment table column (col1,col2) to be mapped"
+)
+
+# ------------------- FILE UPLOAD -------------------
+st.subheader("📂 Upload Metadata / Sample Data (CSV, TXT, XML, PDF)")
+uploaded_file = st.file_uploader(
+    "Upload schema definitions, sample data, or mapping metadata",
+    type=["csv", "txt", "xml", "pdf"]
+)
+
+# ------------------- FILE HANDLING -------------------
+file_content = ""  # Initialize empty file content string
+if uploaded_file is not None:
+    file_name = uploaded_file.name.lower()
+    if file_name.endswith(".csv"):
+        df = pd.read_csv(uploaded_file)
+        file_content = df.to_csv(index=False)
+        st.success(f"CSV file **{uploaded_file.name}** loaded successfully!")
+        st.dataframe(df)
+    elif file_name.endswith(".txt"):
+        file_content = uploaded_file.read().decode("utf-8")
+        st.success(f"Text file **{uploaded_file.name}** loaded successfully!")
+        st.text_area("📄 Text Content", file_content[:1000], height=200)
+    elif file_name.endswith(".xml"):
+        file_content = uploaded_file.read().decode("utf-8")
+        st.success(f"XML file **{uploaded_file.name}** loaded successfully!")
+        st.text_area("📄 XML Content", file_content[:1000], height=200)
+    elif file_name.endswith(".pdf") and PdfReader:
+        pdf = PdfReader(uploaded_file)
+        file_content = "\n".join(
+            [page.extract_text() for page in pdf.pages if page.extract_text()]
+        )
+        st.success(f"PDF file **{uploaded_file.name}** loaded successfully!")
+        st.text_area("📄 PDF Content", file_content[:1000], height=200)
+
+# ------------------- PROMPT BUILDER -------------------
+base_prompt = f"""
+Optimized Prompt for Insurance Source–Target ETL Mapping
+You are a Data Analyst Assistant specializing in ETL mapping for insurance data integration.
+Your task: map source system fields (System6, eBiz, Meridian, CRS, Duckcreek,xml) to a Common Data Model (CDM) for insurance.
+
+Instructions:
+- Always respond only with a Markdown table — no text outside the table.
+- Columns to include:
+  Source System | Source Table | Source Column | Transformation / Logic | Target Table | Target Column
+- If multiple source fields map to one target field, clearly show the formula or logic.
+- If a field needs a constant or derived value, specify it in Transformation / Logic, Like Full Name = First Name + Last Name 
+- Use clear, concise, and consistent naming for all tables and columns.
+- If information is missing, leave the cell blank rather than guessing.
+- In Case of XML Parent Node is TableName Like Account.Policy.PolicyNumber Source table Should be Account.Policy
+
+User Input:
+{prompt}
+
+File Metadata / Schema (if any):
+{file_content[:2000] if file_content else ""}
+"""
+
+# ------------------- FUNCTIONS -------------------
+#    """Convert a markdown table to pandas DataFrame."""
+def parse_markdown_table_to_df(markdown_text: str) -> pd.DataFrame:
+    """Convert a markdown table to pandas DataFrame."""
+    clean_text = "\n".join(
+        line.strip().strip("|").strip() for line in markdown_text.splitlines() if "|" in line
+    )
+    df = pd.read_csv(StringIO(clean_text), sep="|").dropna(axis=1, how="all")
+    df.columns = [c.strip() for c in df.columns]
+    return df
+
+#    """Show download button for DataFrame as Excel."""
+def download_excel_button(df: pd.DataFrame, filename: str):
+    """Show download button for DataFrame as Excel."""
+    output = BytesIO()
+    with pd.ExcelWriter(output, engine="openpyxl") as writer:
+        df.to_excel(writer, index=False, sheet_name="Mapping")
+    st.download_button(
+        label=f"📥 Download {filename}",
+        data=output.getvalue(),
+        file_name=filename,
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    )
+
+# ------------------- OPENAI API CLIENT -------------------
+try:
+    client = OpenAI(api_key=st.secrets.get("OPENAI_API_KEY", None))
+except Exception:
+    import os
+    client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
+
+# ------------------- BUTTONS -------------------
+col1, col2 = st.columns(2)
+
+with col1:
+    run_api = st.button("🚀 Generate Mapping Sheet (OpenAI API)")
+with col2:
+    run_local = st.button("🖥️ Generate Mapping Sheet (Local LLM)")
+
+# ------------------- OPENAI API CALL -------------------
+if run_api:
+    if prompt.strip() == "" and file_content.strip() == "":
+        st.warning("Please provide a prompt or upload a file.")
+    else:
+        with st.spinner("🔮 Generating ETL Mapping Sheet via OpenAI API..."):
+            try:
+                response = client.chat.completions.create(
+                    model="gpt-4o-mini",
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                    messages=[
+                        {"role": "system", "content": "You are an ETL mapping generator for insurance data systems."},
+                        {"role": "user", "content": base_prompt}
+                    ]
+                )
+                mapping_text = response.choices[0].message.content
+                st.subheader("📢 Mapping Suggestion (OpenAI API)")
+                st.markdown(mapping_text)
+                df = parse_markdown_table_to_df(mapping_text)
+                if not df.empty:
+                    st.dataframe(df)
+                    download_excel_button(df, "etl_mapping_api.xlsx")
+            except Exception as e:
+                st.error(f"OpenAI API Error: {e}")
+
+# ------------------- LOCAL LLM CALL -------------------
+if run_local:
+    if prompt.strip() == "" and file_content.strip() == "":
+        st.warning("Please provide a prompt or upload a file.")
+    else:
+        with st.spinner("🖥️ Generating ETL Mapping Sheet via Local LLM..."):
+            try:
+                response = requests.post(
+                    "http://localhost:11434/api/generate",
+                    json={"model": "gpt-oss:20b", "prompt": base_prompt},
+                    stream=True
+                )
+                output = ""
+                for line in response.iter_lines():
+                    if line:
+                        data = line.decode("utf-8")
+                        if "response" in data:
+                            output += data.split('"response":"')[-1].split('"')[0]
+
+                # 🔹 Fix escaped characters and pipes
+                output = output.encode('utf-8').decode('unicode_escape')
+                output = output.replace('\\|', '|')
+
+                st.subheader("📢 Mapping Suggestion (Local LLM)")
+                st.markdown(output)
+
+                df = parse_markdown_table_to_df(output)
+                if not df.empty:
+                    st.dataframe(df)
+                    download_excel_button(df, "etl_mapping_local.xlsx")
+            except Exception as e:
+                st.error(f"Local LLM Error: {e}")
